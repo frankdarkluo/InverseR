@@ -5,7 +5,7 @@ Leaves locked modules (skills.py, capo_env.py, capo_grpo.py, tool_grpo.py, t5_gr
 
 import math
 import re
-from statistics import mean
+from statistics import mean, pstdev
 
 import numpy as np
 from PIL import Image
@@ -174,3 +174,68 @@ def group_length_scales(lengths: list[int], group_size: int = 8) -> list[float]:
     groups = [max(1, sum(lengths[j : j + group_size])) for j in range(0, len(lengths), group_size)]
     avg = sum(groups) / len(groups)
     return [avg / g for g in groups for _ in range(group_size)]
+
+
+ACTION_TAG_RE = re.compile(r"<(?:azimuth_deg|speed_mps)>")
+
+
+def ffpo_token_advantages(
+    base_adv: list[float],
+    events: list[float | None],
+    kinds: list[str],
+    completion_ids: list[list[int]],
+    pieces_of,
+    *,
+    lam: float,
+    shared: bool = False,
+    group_size: int = 8,
+    pad_len: int | None = None,
+) -> list[list[float]]:
+    """Build (B, T) token advantages for FFPO (`A_act = A_g`, `A_pred = A_g + lam * GN(E)`) or Shared-Advantage."""
+    n = len(base_adv)
+    if n == 0 or n % group_size != 0:
+        raise ValueError("Batch size must be a positive multiple of group_size")
+    ae = [0.0] * n
+    if lam != 0.0:
+        for g in range(0, n, group_size):
+            if kinds[g] == "forward":
+                continue
+            vals = [0.0 if events[k] is None else float(events[k]) for k in range(g, g + group_size)]
+            sd = pstdev(vals)
+            if sd > 1e-8:
+                mu = mean(vals)
+                for k, v in zip(range(g, g + group_size), vals, strict=True):
+                    ae[k] = (v - mu) / (sd + 1e-4)
+
+    t_max = pad_len if pad_len is not None else max((len(ids) for ids in completion_ids), default=0)
+    out: list[list[float]] = []
+    for i, ids in enumerate(completion_ids):
+        a_act = float(base_adv[i])
+        a_pred = a_act + lam * ae[i]
+        if lam == 0.0 or kinds[i] == "forward":
+            row = [a_act] * len(ids)
+        elif shared:
+            row = [a_pred] * len(ids)
+        else:
+            pieces = pieces_of(ids)
+            text = "".join(pieces)
+            think_end = text.find("</think>")
+            search_from = think_end + len("</think>") if think_end >= 0 else 0
+            m = ACTION_TAG_RE.search(text, search_from)
+            if m is None:
+                row = [a_act] * len(ids)
+            else:
+                split_char = m.start()
+                row = []
+                pos = 0
+                for p in pieces:
+                    end = pos + len(p)
+                    row.append(a_pred if end <= split_char else a_act)
+                    pos = end
+        if len(row) < t_max:
+            row.extend([0.0] * (t_max - len(row)))
+        else:
+            row = row[:t_max]
+        out.append(row)
+    return out
+

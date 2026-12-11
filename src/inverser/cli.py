@@ -163,8 +163,12 @@ def main() -> int:
     fapo_v2.add_argument("--model-path", type=Path, required=True)
     fapo_v2.add_argument("--adapter", type=Path, required=True)
     fapo_v2.add_argument("--output", type=Path, required=True)
-    fapo_v2.add_argument("--t5-reward", choices=("outcome", "capo"), default="capo")
-    fapo_v2.add_argument("--base-reward", choices=("capo", "outcome"), default="capo")
+    fapo_v2.add_argument("--t5-reward", choices=("outcome", "capo", "additive"), default="capo")
+    fapo_v2.add_argument("--base-reward", choices=("capo", "outcome", "additive"), default="capo")
+    fapo_v2.add_argument("--beta-e", type=float, default=0.0)
+    fapo_v2.add_argument("--ffpo-lambda", type=float, default=0.0)
+    fapo_v2.add_argument("--shared-advantage", action="store_true")
+    fapo_v2.add_argument("--no-fixed-forward", action="store_true")
     fapo_v2.add_argument("--steps", type=int, default=900)
     fapo_v2.add_argument("--seed", type=int, default=42)
     fapo_v2.add_argument("--kl-beta", type=float, default=0.04)
@@ -521,6 +525,10 @@ def main() -> int:
             args.output,
             t5_arm=args.t5_reward,
             base_arm=args.base_reward,
+            beta_e=args.beta_e,
+            ffpo_lambda=args.ffpo_lambda,
+            shared_advantage=args.shared_advantage,
+            fixed_forward=not args.no_fixed_forward,
             steps=args.steps,
             seed=args.seed,
             server_url=args.vllm_server_url,

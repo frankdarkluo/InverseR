@@ -27,6 +27,7 @@ from inverser.capo.capo_env import GoalEpisode
 from inverser.capo.fwd_tools import (
     FWD_CALC_TAG,
     FwdLocate,
+    ffpo_token_advantages,
     forward_reward_v2,
     fwd_tool_result,
     group_length_scales,
@@ -203,6 +204,20 @@ def fapo_v2_rollout(prompts: list, trainer: Any) -> dict[str, list]:
     return merged
 
 
+def _needs_object_move(initial: Layout, goal: Layout) -> bool:
+    """True when at least one non-cue object ball changes status or moves by > 0.25r in the goal."""
+    init_reds = {b.ball_id: (b.status, b.xy_m) for b in initial.balls if b.kind != "cue"}
+    for b in goal.balls:
+        if b.kind == "cue" or b.ball_id not in init_reds:
+            continue
+        st0, xy0 = init_reds[b.ball_id]
+        if b.status != st0:
+            return True
+        if xy0 is not None and b.xy_m is not None and ((b.xy_m[0] - xy0[0]) ** 2 + (b.xy_m[1] - xy0[1]) ** 2) > 0.007**2:
+            return True
+    return False
+
+
 def score_forward_v2(
     answer: str,
     truth: VLMForwardOutput,
@@ -218,12 +233,22 @@ def score_forward_v2(
         return 0.0, None, None
     alpha = 1.0 if mode == "outcome" else 0.25
     fr = forward_reward_v2(pred, truth, radius_m, alpha=alpha, reasoning_tokens=reasoning_tokens, budget=FWD_THINK)
-    return max(0.0, fr.gated - fr.penalty), pred, fr.event
+    return max(0.0, fr.total), pred, fr.event
 
 
-def make_fapo_v2_reward(tokenizer: Any, t5_arm: str, pool: dict[str, Any], base_arm: str = "capo"):
+def make_fapo_v2_reward(
+    tokenizer: Any,
+    t5_arm: str,
+    pool: dict[str, Any],
+    base_arm: str = "capo",
+    *,
+    beta_e: float = 0.0,
+    fixed_forward: bool = True,
+    state_holder: dict[str, Any] | None = None,
+):
     standard = SnookerSimulator(PhysicsConfig())
     cost = tool_grpo.make_tool_cost(t5_grpo.OVER_BUDGET_COST, t5_grpo.MAX_TOOL_COST)
+    fwd_mode = "capo" if fixed_forward else base_arm
 
     def reward_fn(
         completion_ids,
@@ -239,7 +264,7 @@ def make_fapo_v2_reward(tokenizer: Any, t5_arm: str, pool: dict[str, Any], base_
         log_metric=None,
         **_,
     ):
-        rewards, valid, hits, events, forward = [], [], [], [], []
+        rewards, valid, hits, events, ffpo_evs, forward = [], [], [], [], [], []
         for n, (ids, k, kd) in enumerate(zip(completion_ids, key, kind, strict=True)):
             _, answer, thought = capo_grpo.decode_completion(tokenizer, ids)
             if kd == "forward":
@@ -247,36 +272,52 @@ def make_fapo_v2_reward(tokenizer: Any, t5_arm: str, pool: dict[str, Any], base_
                 fwd_in = VLMForwardInput.model_validate(row["scene"]["forward"])
                 truth = VLMForwardOutput.model_validate(row["label"]["truth"])
                 r, pred, ev = score_forward_v2(
-                    answer, truth, fwd_in.ball_radius_m, fwd_in.ball_count, mode=base_arm, reasoning_tokens=thought
+                    answer, truth, fwd_in.ball_radius_m, fwd_in.ball_count, mode=fwd_mode, reasoning_tokens=thought
                 )
                 forward.append((n, r, pred, truth, fwd_in.ball_radius_m))
                 valid.append(pred is not None)
                 hits.append(None)
                 events.append(ev)
+                ffpo_evs.append(None)
             else:
                 if kd == "t5":
                     row, mode = pool["t5"][k], t5_arm
+                    init_lay = Layout.model_validate(row["initial"])
+                    goal_lay = Layout.model_validate(row["goal"])
                     episode = GoalEpisode(
                         VLMGoalInput.model_validate(row["task"]),
-                        Layout.model_validate(row["initial"]),
-                        Layout.model_validate(row["goal"]),
+                        init_lay,
+                        goal_lay,
                         t5_grpo.table(*(row["physics"] or ())),
                     )
                     for earlier in row["replies"]:
                         episode.step(earlier)
                 else:
                     row, mode = pool["t4"][k], base_arm
+                    init_lay = Layout.model_validate(row["label"]["initial"])
+                    goal_lay = Layout.model_validate(row["label"]["goal"])
                     episode = GoalEpisode(
                         VLMGoalInput.model_validate(row["scene"]["goals"][0]),
-                        Layout.model_validate(row["label"]["initial"]),
-                        Layout.model_validate(row["label"]["goal"]),
+                        init_lay,
+                        goal_lay,
                         standard,
                     )
-                r, shot = capo_grpo.score_goal_completion(answer, episode, mode=mode, beta_e=0.0)
+                r, shot = capo_grpo.score_goal_completion(answer, episode, mode=mode, beta_e=beta_e)
                 valid.append(shot is not None)
                 hits.append(shot["success"] if shot else 0.0)
-                events.append(shot["event"] if shot else None)
+                ev_raw = shot["event"] if shot else None
+                events.append(ev_raw)
+                # Guard against trivial zero-contact forecasts when an object ball must move to reach the goal.
+                if shot is None or (shot.get("zero_contact", 0.0) > 0.5 and _needs_object_move(init_lay, goal_lay)):
+                    ffpo_evs.append(0.0)
+                else:
+                    ffpo_evs.append(ev_raw)
             rewards.append(r)
+
+        if state_holder is not None:
+            state_holder["ffpo_events"] = ffpo_evs
+            state_holder["completion_ids"] = [list(x) for x in completion_ids]
+            state_holder["kinds"] = list(kind)
 
         a, b = forward[:GROUP], forward[GROUP:]
         if len(a) == len(b) == GROUP:
@@ -317,6 +358,10 @@ def run_fapo_v2_grpo(
     *,
     t5_arm: str = "capo",
     base_arm: str = "capo",
+    beta_e: float = 0.0,
+    ffpo_lambda: float = 0.0,
+    shared_advantage: bool = False,
+    fixed_forward: bool = True,
     steps: int = 900,
     seed: int = 42,
     server_url: str,
@@ -334,8 +379,9 @@ def run_fapo_v2_grpo(
 
     from inverser.wandb_tracker import start_wandb_run
 
-    if not torch.cuda.is_available() or steps <= 0 or t5_arm not in unified_grpo.T5_ARMS:
-        raise ValueError("FAPO-v2 GRPO needs CUDA, positive steps and a valid T5 arm")
+    valid_arms = ("capo", "outcome", "additive")
+    if not torch.cuda.is_available() or steps <= 0 or t5_arm not in valid_arms or base_arm not in valid_arms:
+        raise ValueError("FAPO-v2 / FFPO GRPO needs CUDA, positive steps and arms in " + str(valid_arms))
     if os.environ.get("WANDB_MODE", "online").lower() != "online":
         raise ValueError("The unified runs log to W&B online; unset WANDB_MODE")
     output.mkdir(parents=True)
@@ -343,9 +389,13 @@ def run_fapo_v2_grpo(
     t5_grpo.ROWS.update(pool["t5"])
     here = Path(__file__)
     settings = {
-        "purpose": "FAPO-v2 unified tool RL over T1-T5",
+        "purpose": "FFPO / FAPO-v2 unified tool RL over T1-T5",
         "t5_arm": t5_arm,
         "base_arm": base_arm,
+        "beta_e": beta_e,
+        "ffpo_lambda": ffpo_lambda,
+        "shared_advantage": shared_advantage,
+        "fixed_forward": fixed_forward,
         "plan": PLAN,
         "group": GROUP,
         "fwd_no_tool_share": fwd_no_tool_share,
@@ -362,9 +412,13 @@ def run_fapo_v2_grpo(
             for p in (here, here.with_name("fwd_tools.py"), here.with_name("unified_grpo.py"))
         },
     }
-    arm = f"fapo-v2-{t5_arm}" if base_arm == "capo" else "fapo-v2-outcome-all"
+    if ffpo_lambda != 0.0:
+        tag_mode = "shared-adv" if shared_advantage else "ffpo"
+        arm = f"{tag_mode}-lam{ffpo_lambda:g}-{base_arm}"
+    else:
+        arm = f"fapo-v2-{t5_arm}" if base_arm == "capo" else f"fapo-v2-{base_arm}"
     name = f"{arm}-seed{seed}" + (f"-smoke{count}" if count else "")
-    run = start_wandb_run(name=name, job_type="rl", config=settings, tags=["rl", "fapo-v2", arm], group="fapo-v2")
+    run = start_wandb_run(name=name, job_type="rl", config=settings, tags=["rl", "ffpo", arm], group="ffpo")
     if run is None:
         raise RuntimeError("W&B did not start; set WANDB_API_KEY in .env")
 
@@ -378,6 +432,8 @@ def run_fapo_v2_grpo(
         [{"prompt": row["prompt"], "images": row["images"], "key": key, "kind": "t5"} for key, row in pool["t5"].items()]
     ).with_transform(lambda b: b | {"images": [[t5_grpo.rgb(p) for p in names] for names in b["images"]]})
     rng = random.Random(seed)
+    step_state: dict[str, Any] = {}
+    tok = processor.tokenizer
 
     class FAPOV2Trainer(GRPOTrainer):
         def _generate_and_score_completions(self, inputs: list[dict]) -> dict:
@@ -390,18 +446,33 @@ def run_fapo_v2_grpo(
             self.unified_keys = [x["key"] for x in batch]
             self.unified_fwd_modes = [x["fwd_mode"] for x in batch]
             out = super()._generate_and_score_completions(batch)
+            cmask = out["completion_mask"]
+            b_local, t_pad = cmask.shape
+            if ffpo_lambda != 0.0 and "ffpo_events" in step_state:
+                tok_adv = ffpo_token_advantages(
+                    out["advantages"].tolist(),
+                    step_state["ffpo_events"],
+                    step_state["kinds"],
+                    step_state["completion_ids"],
+                    lambda xs: tok.batch_decode([[i] for i in xs]),
+                    lam=ffpo_lambda,
+                    shared=shared_advantage,
+                    group_size=self.num_generations,
+                    pad_len=t_pad,
+                )
+                out["advantages"] = torch.tensor(tok_adv, dtype=out["advantages"].dtype, device=cmask.device)
             if not group_length_norm:
                 return out
-            cmask = out["completion_mask"]
             lmask = cmask if "tool_mask" not in out else cmask * out["tool_mask"]
             local_lens = lmask.sum(dim=1)
             all_lens = self.accelerator.gather(local_lens).tolist()
             scales = group_length_scales(all_lens, self.num_generations)
-            b_local = local_lens.shape[0]
             start = self.accelerator.process_index * b_local
             s_tensor = torch.tensor(
                 scales[start : start + b_local], dtype=out["advantages"].dtype, device=local_lens.device
             )
+            if out["advantages"].dim() == 2:
+                s_tensor = s_tensor.unsqueeze(1)
             out["advantages"] = out["advantages"] * s_tensor
             return out
 
@@ -443,7 +514,18 @@ def run_fapo_v2_grpo(
 
     trainer = FAPOV2Trainer(
         model=policy,
-        reward_funcs=[make_fapo_v2_reward(processor.tokenizer, t5_arm, pool, base_arm), v2_cost],
+        reward_funcs=[
+            make_fapo_v2_reward(
+                processor.tokenizer,
+                t5_arm,
+                pool,
+                base_arm,
+                beta_e=beta_e,
+                fixed_forward=fixed_forward,
+                state_holder=step_state,
+            ),
+            v2_cost,
+        ],
         args=config,
         processing_class=processor,
         train_dataset=dataset,
@@ -464,8 +546,12 @@ def main() -> None:
     ap.add_argument("--model-path", type=Path, required=True)
     ap.add_argument("--adapter", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--t5-reward", choices=unified_grpo.T5_ARMS, default="capo")
-    ap.add_argument("--base-reward", choices=unified_grpo.BASE_ARMS, default="capo")
+    ap.add_argument("--t5-reward", choices=("capo", "outcome", "additive"), default="capo")
+    ap.add_argument("--base-reward", choices=("capo", "outcome", "additive"), default="capo")
+    ap.add_argument("--beta-e", type=float, default=0.0, help="additive physics reward weight")
+    ap.add_argument("--ffpo-lambda", type=float, default=0.0, help="FFPO forecast advantage weight (e.g. 0.25, 0.5, 1.0)")
+    ap.add_argument("--shared-advantage", action="store_true", help="ablation: apply A_g + lambda*A_E to all tokens")
+    ap.add_argument("--no-fixed-forward", action="store_true", help="vary forward alpha with base_arm instead of keeping FAPO forward fixed")
     ap.add_argument("--steps", type=int, default=900)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--kl-beta", type=float, default=0.04)
@@ -483,6 +569,10 @@ def main() -> None:
         args.output,
         t5_arm=args.t5_reward,
         base_arm=args.base_reward,
+        beta_e=args.beta_e,
+        ffpo_lambda=args.ffpo_lambda,
+        shared_advantage=args.shared_advantage,
+        fixed_forward=not args.no_fixed_forward,
         steps=args.steps,
         seed=args.seed,
         server_url=args.vllm_server_url,

@@ -14,6 +14,7 @@ from inverser.benchmark.vlm_suite import VLMForwardOutput
 from inverser.capo.capo_trainer import mask_tool_results
 from inverser.capo.fwd_tools import (
     FwdLocate,
+    ffpo_token_advantages,
     forward_reward_v2,
     fwd_tool_result,
     group_length_scales,
@@ -188,3 +189,35 @@ def test_build_forward_tools_and_error_recovery_masking(tmp_path: Path):
     mask_tool_results(labels, ids, lambda xs: [pieces[i] for i in xs], failed_calls=True)
     unmasked = [p for p, lab in zip(pieces, labels[0].tolist()) if lab != -100]
     assert unmasked == ["1. Locate: ", "<call>", "locate: initial", "</call>", "<answer>ok</answer>"]
+
+
+def test_ffpo_token_advantages_vs_shared_ablation():
+    vocab = [
+        "1. Plan</think>\n<answer>\n",
+        "<collisions>1:true</collisions>\n",
+        "<first_contact>1</first_contact>\n",
+        "<cushion_set>none</cushion_set>\n",
+        "<azimuth_deg>45.0</azimuth_deg>\n",
+        "<cue_speed_mps>1.2</cue_speed_mps>\n</answer>",
+    ]
+    comp_ids = [list(range(len(vocab))) for _ in range(4)]
+    # Row 0: Know-but-Miss (A_g = -0.8, E = 1.0); Row 1: Fluke (A_g = +0.5, E = 0.0)
+    base_adv = [-0.8, 0.5, 1.2, -0.9]
+    events = [1.0, 0.0, 1.0, 0.0]
+    kinds = ["t4_none"] * 4
+
+    ffpo = ffpo_token_advantages(
+        base_adv, events, kinds, comp_ids, lambda xs: [vocab[i] for i in xs], lam=0.5, shared=False, group_size=4
+    )
+    shared = ffpo_token_advantages(
+        base_adv, events, kinds, comp_ids, lambda xs: [vocab[i] for i in xs], lam=0.5, shared=True, group_size=4
+    )
+    # Know-but-Miss (row 0): forecast tokens (0..3) get boosted > A_act, while action tokens (4..5) stay A_act = -0.8
+    assert ffpo[0][0] == pytest.approx(ffpo[0][3]) and ffpo[0][0] > -0.8
+    assert ffpo[0][4] == pytest.approx(-0.8) and ffpo[0][5] == pytest.approx(-0.8)
+    # Fluke (row 1): forecast tokens get penalized < A_act, while action tokens stay A_act = +0.5
+    assert ffpo[1][0] < 0.5 and ffpo[1][4] == pytest.approx(0.5)
+    # Shared-Advantage ablation: action tokens also receive the forecast bonus/penalty
+    assert shared[0][4] == pytest.approx(ffpo[0][0])
+    assert shared[1][4] == pytest.approx(ffpo[1][0])
+
