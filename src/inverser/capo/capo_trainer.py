@@ -251,6 +251,7 @@ def run_sft(
     save_every: int | None = None,
     fsdp: bool = False,
     per_device_batch: int = 4,
+    learning_rate: float = 2e-5,
     init_adapter: Path | None = None,
     mask_results: bool = False,
     mask_failed_calls: bool = False,
@@ -338,7 +339,7 @@ def run_sft(
         gradient_checkpointing=not fsdp,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         bf16=True,
-        learning_rate=2e-5,
+        learning_rate=learning_rate,
         logging_steps=1,
         # Intermediate adapters (checkpoint-N) let validation track T4 during long SFT runs.
         save_strategy="steps" if save_every else "no",
@@ -370,7 +371,7 @@ def run_sft(
         model_name=model.name,
         lora_rank=64,
         effective_batch_size=eff_bs,
-        learning_rate=2e-5,
+        learning_rate=learning_rate,
         steps=steps,
         seed=seed,
     )
@@ -390,7 +391,7 @@ def run_sft(
                 "examples": len(dataset),
                 "lora_rank": 64,
                 "lora_alpha": 128,
-                "learning_rate": 2e-5,
+                "learning_rate": learning_rate,
                 "loss": ("completion_only_tool_results_and_failed_calls_masked" if mask_failed_calls else
                          "completion_only_tool_results_masked" if mask_results else "completion_only"),
             }

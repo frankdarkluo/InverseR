@@ -145,6 +145,7 @@ def main() -> int:
     capo_sft.add_argument(
         "--per-device-batch", type=int, default=4, help="rows per GPU micro-batch (long traces: 2)"
     )
+    capo_sft.add_argument("--learning-rate", type=float, default=2e-5, help="peak SFT learning rate")
     capo_sft.add_argument("--init-adapter", type=Path, help="warm-start from this SFT adapter")
     capo_sft.add_argument(
         "--mask-tool-results", action="store_true", help="no loss on inserted <result>...</result> tool outputs"
@@ -504,6 +505,7 @@ def main() -> int:
             save_every=args.save_every,
             fsdp=args.fsdp,
             per_device_batch=args.per_device_batch,
+            learning_rate=args.learning_rate,
             init_adapter=args.init_adapter,
             mask_results=args.mask_tool_results,
             mask_failed_calls=args.mask_failed_calls,
