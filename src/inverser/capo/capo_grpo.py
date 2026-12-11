@@ -359,6 +359,10 @@ def run_grpo(
     )
     policy = PeftModel.from_pretrained(backbone, adapter, is_trainable=True, local_files_only=True)
     processor = AutoProcessor.from_pretrained(base, local_files_only=True)
+    # TRL left-pads prompt_ids but rebuilds the image markers (mm_token_type_ids) with this
+    # processor's padding, right by default: every shorter prompt in a batch then had its rope
+    # positions shifted around the images (2026-11-27; v3 runs before this trained that way).
+    processor.tokenizer.padding_side = "left"
     by_id = {row["label"]["scene_id"]: row for row in rows}
     paired = task in ("forward", "joint")  # anchor/twin sampling and DAPO for every arm
     pairs = complete_twins(forward_rows if joint else rows) if paired else []

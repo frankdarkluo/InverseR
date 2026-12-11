@@ -256,20 +256,6 @@ class TrialLedger:
             )
             return reservation, None
 
-    def physics_usage_by_role(self) -> dict[str, dict[str, int]]:
-        with self._lock:
-            rows = self.connection.execute(
-                "SELECT COALESCE(c.role,'unclassified'),COUNT(*),"
-                "COALESCE(SUM(p.evaluations),0),"
-                "SUM(CASE WHEN p.status='reserved' THEN 1 ELSE 0 END) "
-                "FROM physics p LEFT JOIN physics_cache c ON c.reservation=p.id "
-                "GROUP BY COALESCE(c.role,'unclassified')"
-            ).fetchall()
-        return {
-            row[0]: {"attempts": row[1], "evaluations": row[2], "unresolved": row[3]}
-            for row in rows
-        }
-
     def finish_cached_physics(
         self, reservation: int, evaluations: int, *, replay: Replay | None, error_code: str | None
     ) -> None:

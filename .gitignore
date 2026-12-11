@@ -100,3 +100,11 @@ Thumbs.db
 !/data/research/capo-v3-rl-v1/*/manifest.json
 !/data/research/capo-v3-rl-v1/*/summary.json
 !/data/research/capo-v3-rl-v1/*/metrics.csv
+youtube.txt
+/icml2027/
+/docs/slides/
+/curling/bin/
+/curling/data/
+/curling/envs/
+/curling/outputs/
+/curling/third_party/

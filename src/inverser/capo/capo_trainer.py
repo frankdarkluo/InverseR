@@ -2,6 +2,8 @@
 
 import json
 import math
+import os
+import re
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -192,6 +194,34 @@ def sft_examples(
     return rows
 
 
+# What the harness inserts after </call> (scripts/tool_t4_eval.py, tool_grpo): a tool result is read, not written.
+TOOL_RESULT = re.compile(r"\n?<result>.*?(?:</result>|$)", re.S)
+# A call the tool answered with an error (error-recovery data, VideoPkg-style): it stays in the context so the
+# correction that follows is conditioned on it, but it is not imitated (only with failed_calls=True).
+FAILED_CALL = re.compile(r"<call>(?:(?!</call>).)*</call>(?=\n?<result>error)", re.S)
+
+
+def mask_tool_results(labels, input_ids, pieces_of, failed_calls: bool = False) -> None:
+    """Set labels to -100, in place, on completion tokens that overlap an inserted tool result, so SFT trains
+    the reasoning, the calls and the answer but not the tool's output (as ToRA, MathCoder and ReTool do).
+    Spans are found on the decoded completion, since tags merge with neighbouring text into one token.
+    `pieces_of(ids)` returns the text of each token id. failed_calls=True also masks each <call>...</call>
+    whose <result> starts with "error"; the default leaves the behaviour unchanged."""
+    for row in range(labels.shape[0]):
+        pos = (labels[row] != -100).nonzero().flatten().tolist()
+        if not pos:
+            continue
+        pieces = pieces_of(input_ids[row, pos].tolist())
+        text = "".join(pieces)
+        spans = [m.span() for m in TOOL_RESULT.finditer(text)] + ([m.span() for m in FAILED_CALL.finditer(text)] if failed_calls else [])
+        start = 0
+        for p, piece in zip(pos, pieces):
+            end = start + len(piece)
+            if any(start < e and end > s for s, e in spans):
+                labels[row, p] = -100
+            start = end
+
+
 def _training_dataset(split: Path, count: int | None):
     from datasets import Dataset
 
@@ -220,11 +250,15 @@ def run_sft(
     effective_batch_size: int = 32,
     save_every: int | None = None,
     fsdp: bool = False,
+    per_device_batch: int = 4,
+    init_adapter: Path | None = None,
+    mask_results: bool = False,
+    mask_failed_calls: bool = False,
 ) -> dict[str, object]:
     # Keep optional GPU packages and CUDA initialization out of corpus and scoring commands.
     import torch
     from accelerate import PartialState
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoModelForImageTextToText, AutoProcessor, Trainer, TrainingArguments
     from trl.trainer.sft_trainer import DataCollatorForVisionLanguageModeling
 
@@ -232,12 +266,16 @@ def run_sft(
         raise RuntimeError("CAPO SFT requires CUDA")
     if steps < 1 or effective_batch_size < 1:
         raise ValueError("SFT needs positive optimizer-step and batch-size budgets")
-    distributed = PartialState()
+    if mask_failed_calls and not mask_results:
+        raise ValueError("--mask-failed-calls needs --mask-tool-results")
+    # INVERSER_DDP_BACKEND=gloo when NCCL cannot start (it needs NVML, e.g. msra after a driver update without reboot).
+    backend = os.environ.get("INVERSER_DDP_BACKEND")
+    distributed = PartialState(backend=backend)
     torch.manual_seed(seed)
     with distributed.main_process_first():
         dataset = _training_dataset(split, count)
     world_size = max(1, distributed.num_processes)
-    per_device_bs = 4 if len(dataset) >= 4 * world_size else 1
+    per_device_bs = per_device_batch if len(dataset) >= per_device_batch * world_size else 1
     grad_accum = max(1, effective_batch_size // (world_size * per_device_bs))
     if distributed.is_main_process:
         create_artifact_dir(output, 2_000_000_000)
@@ -252,10 +290,13 @@ def run_sft(
     backbone.config.use_cache = False
     # The language model reads text_config; FSDP activation checkpointing would grow its KV cache.
     backbone.config.text_config.use_cache = False
-    policy = get_peft_model(
-        backbone,
-        LoraConfig(r=64, lora_alpha=128, target_modules=LORA_TARGETS, task_type="CAUSAL_LM"),
-    )
+    if init_adapter is not None:  # warm start: keep training an earlier SFT adapter
+        policy = PeftModel.from_pretrained(backbone, init_adapter, is_trainable=True, local_files_only=True)
+    else:
+        policy = get_peft_model(
+            backbone,
+            LoraConfig(r=64, lora_alpha=128, target_modules=LORA_TARGETS, task_type="CAUSAL_LM"),
+        )
     names = [name for name, param in policy.named_parameters() if param.requires_grad]
     if not all(
         any(part in name for name in names)
@@ -278,6 +319,10 @@ def run_sft(
                     images.append(image.convert("RGB"))
             example["images"] = images
         batch = collator(examples)
+        if mask_results:
+            tokenizer = processor.tokenizer
+            mask_tool_results(batch["labels"], batch["input_ids"], lambda ids: tokenizer.batch_decode([[i] for i in ids]),
+                              failed_calls=mask_failed_calls)
         if not (batch["labels"] != -100).any(dim=1).all():
             raise ValueError("Each SFT row must expose completion tokens to the loss")
         return batch
@@ -289,6 +334,7 @@ def run_sft(
         per_device_train_batch_size=per_device_bs,
         gradient_accumulation_steps=grad_accum,
         ddp_find_unused_parameters=False if world_size > 1 else None,
+        ddp_backend=backend,
         gradient_checkpointing=not fsdp,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         bf16=True,
@@ -345,7 +391,8 @@ def run_sft(
                 "lora_rank": 64,
                 "lora_alpha": 128,
                 "learning_rate": 2e-5,
-                "loss": "completion_only",
+                "loss": ("completion_only_tool_results_and_failed_calls_masked" if mask_failed_calls else
+                         "completion_only_tool_results_masked" if mask_results else "completion_only"),
             }
             | extract_dataset_metadata(split),
             tags=["sft", "answer-tag-v2"],
@@ -403,7 +450,8 @@ def run_sft(
                 "trainable_names": names,
                 "lora_rank": 64,
                 "lora_alpha": 128,
-                "loss": "completion_only",
+                "loss": ("completion_only_tool_results_and_failed_calls_masked" if mask_failed_calls else
+                         "completion_only_tool_results_masked" if mask_results else "completion_only"),
                 "attention": "sdpa",
             },
         )

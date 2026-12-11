@@ -259,7 +259,9 @@ def run_agentic_baseline(
                 simulator = get_simulator()
                 initial = Layout.model_validate(label["initial"])
                 goal = Layout.model_validate(label["goal"])
-                task = VLMGoalInput.model_validate(query["goals"][-1])
+                # The search reuses one episode for up to SEARCH_CALLS shots; inverser's T5 caps attempts at 3,
+                # v1's at 6 (the Table 1 runs), so keep 6 or DeepPhy reflection stops at "Episode already terminated".
+                task = VLMGoalInput.model_validate(query["goals"][-1] | {"max_attempts": SEARCH_CALLS})
                 env = GoalEpisode(task, initial, goal, simulator)
                 initial_images = (
                     _asset(split / "public", task.initial_image, key),
