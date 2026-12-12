@@ -221,3 +221,53 @@ def test_ffpo_token_advantages_vs_shared_ablation():
     assert shared[0][4] == pytest.approx(ffpo[0][0])
     assert shared[1][4] == pytest.approx(ffpo[1][0])
 
+
+def test_wrap_reward_with_events_zeros_trivial_zero_contact():
+    from inverser.capo import capo_grpo
+    from inverser.capo.ffpo_grpo import wrap_reward_with_events
+    from inverser.schemas import Layout
+
+    init_lay = Layout.model_validate(
+        {
+            "balls": [
+                {"ball_id": "cue", "kind": "cue", "status": "on_table", "xy_m": [0.5, 0.5]},
+                {"ball_id": "red_1", "kind": "red", "status": "on_table", "xy_m": [0.8, 0.8]},
+            ]
+        }
+    )
+    goal_move = Layout.model_validate(
+        {
+            "balls": [
+                {"ball_id": "cue", "kind": "cue", "status": "on_table", "xy_m": [0.5, 0.5]},
+                {"ball_id": "red_1", "kind": "red", "status": "pocketed", "xy_m": None},
+            ]
+        }
+    )
+
+    class _DummyEp:
+        def __init__(self, i, g):
+            self.initial, self.goal = i, g
+
+    def fake_base(completion_ids, key, kind):
+        # Simulate unified_reward calling score_goal_completion on non-forward items
+        for kd in kind:
+            if kd != "forward":
+                capo_grpo.score_goal_completion("ans", _DummyEp(init_lay, goal_move), mode="capo", beta_e=0.0)
+        return [0.5] * len(kind)
+
+    holder = {}
+    wrapped = wrap_reward_with_events(fake_base, holder)
+    from unittest import mock
+
+    shots = [
+        (0.2, {"event": 1.0, "zero_contact": 1.0, "success": 0.0}),  # trivial empty-felt miss -> zeroed!
+        (0.8, {"event": 1.0, "zero_contact": 0.0, "success": 1.0}),  # real contact hit -> kept 1.0!
+    ]
+    with mock.patch.object(capo_grpo, "score_goal_completion", side_effect=shots):
+        # Re-bind orig_score inside wrap_reward_with_events so it uses our mock
+        wrapped = wrap_reward_with_events(fake_base, holder)
+        res = wrapped([[1], [2], [3]], ["k0", "k1", "k2"], ["forward", "t4_none", "t4_tools"])
+    assert res == [0.5, 0.5, 0.5]
+    assert holder["ffpo_events"] == [None, 0.0, 1.0]
+
+
