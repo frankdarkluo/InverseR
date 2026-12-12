@@ -36,7 +36,7 @@ def wrap_reward_with_events(base_reward_fn, state_holder: dict[str, Any]):
             r, shot = orig_score(text, episode, mode=mode, beta_e=beta_e)
             if shot is None:
                 goal_evs.append(0.0)
-            elif shot.get("zero_contact", 0.0) > 0.5 and _needs_object_move(episode.initial, episode.goal):
+            elif shot.get("zero_contact", 0.0) > 0.5 and _needs_object_move(episode.initial, episode.target):
                 goal_evs.append(0.0)
             else:
                 goal_evs.append(shot["event"])

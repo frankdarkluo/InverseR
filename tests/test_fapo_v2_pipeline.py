@@ -223,10 +223,36 @@ def test_ffpo_token_advantages_vs_shared_ablation():
 
 
 def test_wrap_reward_with_events_zeros_trivial_zero_contact():
+    from inverser.benchmark.vlm_suite import VLMGoalInput
     from inverser.capo import capo_grpo
+    from inverser.capo.capo_env import GoalEpisode
     from inverser.capo.ffpo_grpo import wrap_reward_with_events
     from inverser.schemas import Layout
 
+    sim = SnookerSimulator(PhysicsConfig())
+    pub = DATA_ROOT / "public"
+    if pub.exists():
+        sc = json.loads(next((pub / "scenes.jsonl").open()))
+        lab = json.loads(next((DATA_ROOT / "private/labels.jsonl").open()))
+        real_ep = GoalEpisode(
+            VLMGoalInput.model_validate(sc["goals"][0]),
+            Layout.model_validate(lab["initial"]),
+            Layout.model_validate(lab["goal"]),
+            sim,
+        )
+    else:
+        pytest.skip("validation split not present")
+
+    def fake_base(completion_ids, key, kind):
+        for kd in kind:
+            if kd != "forward":
+                capo_grpo.score_goal_completion("ans", real_ep, mode="capo", beta_e=0.0)
+        return [0.5] * len(kind)
+
+    holder = {}
+    from unittest import mock
+
+    # Force target to require an object-ball move (pocketed red_1)
     init_lay = Layout.model_validate(
         {
             "balls": [
@@ -243,28 +269,13 @@ def test_wrap_reward_with_events_zeros_trivial_zero_contact():
             ]
         }
     )
-
-    class _DummyEp:
-        def __init__(self, i, g):
-            self.initial, self.goal = i, g
-
-    def fake_base(completion_ids, key, kind):
-        # Simulate unified_reward calling score_goal_completion on non-forward items
-        for kd in kind:
-            if kd != "forward":
-                capo_grpo.score_goal_completion("ans", _DummyEp(init_lay, goal_move), mode="capo", beta_e=0.0)
-        return [0.5] * len(kind)
-
-    holder = {}
-    wrapped = wrap_reward_with_events(fake_base, holder)
-    from unittest import mock
+    real_ep.initial, real_ep.target = init_lay, goal_move
 
     shots = [
-        (0.2, {"event": 1.0, "zero_contact": 1.0, "success": 0.0}),  # trivial empty-felt miss -> zeroed!
-        (0.8, {"event": 1.0, "zero_contact": 0.0, "success": 1.0}),  # real contact hit -> kept 1.0!
+        (0.2, {"event": 1.0, "zero_contact": 1.0, "success": 0.0}),
+        (0.8, {"event": 1.0, "zero_contact": 0.0, "success": 1.0}),
     ]
     with mock.patch.object(capo_grpo, "score_goal_completion", side_effect=shots):
-        # Re-bind orig_score inside wrap_reward_with_events so it uses our mock
         wrapped = wrap_reward_with_events(fake_base, holder)
         res = wrapped([[1], [2], [3]], ["k0", "k1", "k2"], ["forward", "t4_none", "t4_tools"])
     assert res == [0.5, 0.5, 0.5]
