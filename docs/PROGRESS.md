@@ -97,8 +97,8 @@ All four arms share the exact `train-unified-grpo` prompt/data stream so differe
 ### Baseline Evaluation (`test-500`)
 | Model | `T1` | `T2_set` | `T3@1r` | `S_total` | `T4` (`No-Tool`) | `T4` (`With-Tool`) | `T5` (Std Ice) | `T5H` (Hidden Ice) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Qwen3.5-9B` (Zero-shot) | `42.2` | `94.2` | `12.6` | `46.0` | `0.6` | `3.6` | `4.2` | `4.0` |
-| `GPT-5.4` (Zero-shot) | `54.8` | `93.4` | `42.0` | `61.3` | `1.8` | — | `9.6` | `6.6` |
+| `Qwen3.5-9B` (Zero-shot) | `15.8` | `61.8` | `37.4` | `38.2` | `0.2` | — | `0.0` | `0.2` |
+| `Billiards SFT` (Zero-shot Transfer) | `6.6` | `64.8` | `22.3` | `30.4` | `0.0` | `0.0` | `0.2` | `0.0` |
 
 ### Isomorphic Single-Stage Curling SFT (`curling-sft-v2-recover`, Active 1.00-Epoch Run)
 - **`63,312` rows** built by `curling/scripts/build_curling_sft.py` + `build_curling_recover.py`:
