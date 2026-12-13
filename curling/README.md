@@ -13,6 +13,7 @@ Championship mixed-doubles curling benchmark (`T1`–`T5` + hidden-ice `T5H`), S
 | `build_curling_sft.py` | Isomorphic `inverser-sft-v2` SFT builder (`60/40` Forward `locate+calc`/white-box, `70/30` `T4` all-tools/white-box, and `T5/T5H` calibration episodes) |
 | `build_curling_recover.py` | Injects `15%` error-recovery segments (`failed <call> -> tool error -> 1-line fix -> corrected <call>`) verified against `curling_tools_eval` |
 | `curling_tools_eval.py`, `curling_eval.py`, `eval_report.py` | In-process vLLM think-time tool evaluator (`FWD`, `T4`, `T5`, `T5H`), OpenAI-endpoint evaluator, and summary reporter |
+| `failure_diagnosis.py` | Three-level failure attribution across scene perception (`reading_forward` / `Read:`), physical priors (`too_slow`, turn, curl compensation, component oracles), and feedback utilization |
 
 ## Quick Build & Pipeline
 
@@ -43,14 +44,15 @@ Championship mixed-doubles curling benchmark (`T1`–`T5` + hidden-ice `T5H`), S
    cd ..
    PYTHONPATH=src python -m inverser train-capo-sft \
      --split data/research/curling-sft-v2-recover \
-     --output data/research/curling-sft-v2-recover-seed42 \
-     --model-path Qwen/Qwen3.5-9B --steps 900 --save-every 300 --seed 42 \
+     --output data/research/curling-sft-v2-recover-1ep-seed42 \
+     --model-path Qwen/Qwen3.5-9B --steps 1979 --save-every 400 --seed 42 \
      --per-device-batch 1 --mask-tool-results --mask-failed-calls
    ```
 
-4. **Evaluate**:
+4. **Evaluate & Run 3-Level Failure Attribution**:
    ```bash
    PYTHONPATH=../src python scripts/curling_tools_eval.py --model <merged_model> \
      --bench data/bench --split test --tasks T4 --mode all --count 500 --out outputs/t4_tools.jsonl
    python -I scripts/eval_report.py data/bench test outputs/*.jsonl
+   python -I scripts/failure_diagnosis.py data/bench test sft=outputs/t4_tools.jsonl
    ```

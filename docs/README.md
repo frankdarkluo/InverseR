@@ -1,9 +1,8 @@
 # InverseR 文档导航
 
-InverseR 已接受 G1 的有限分层证据范围，并锁定小型开发诊断面板。项目概览、数据规模、
-当前进展和分阶段 TODO 见[根 README](../README.md)。新 goal 的 GPU/API 范围以
-[CAPO 当前执行计划](research/capo_execution.md)为准；真实动作 GT、新 benchmark 冻结、
-贡献判断和盲测 gate 不会因该授权自动通过。
+- **[最新实验进展与四象限归因汇总（2026-12）](PROGRESS.md)**：双域基准（台球 + 冰壶）、**Prediction–Control Gap** 四象限诊断、`Unified SFT` / `Outcome GRPO` / `Scalar FAPO` (`120–900` 步) 完整评测表，以及 **FFPO** 分块信用分配对照实验进展。
+
+项目概览、核心脚本与快速复现命令见[根 README](../README.md)，冰壶域独立流水线见 [`curling/README.md`](../curling/README.md)。历史开发方案与阶段性设计文档保留如下供溯源参考。
 
 ## Research：研究路线与文献
 

@@ -177,6 +177,24 @@ def main() -> int:
     fapo_v2.add_argument("--no-group-length-norm", action="store_true")
     fapo_v2.add_argument("--count", type=int)
     fapo_v2.add_argument("--vllm-server-url", required=True)
+    ffpo = commands.add_parser(
+        "train-ffpo-grpo",
+        help="Controlled FFPO and Shared-Advantage unified RL over T1-T5",
+    )
+    ffpo.add_argument("--rows", type=Path, default=Path("data/research/inverser-t5-rl/rows.jsonl"))
+    ffpo.add_argument("--split", type=Path, default=Path("data/research/inverser/rl"))
+    ffpo.add_argument("--model-path", type=Path, required=True)
+    ffpo.add_argument("--adapter", type=Path, required=True)
+    ffpo.add_argument("--output", type=Path, required=True)
+    ffpo.add_argument("--t5-reward", choices=("outcome", "capo"), default="capo")
+    ffpo.add_argument("--base-reward", choices=("capo", "outcome"), default="capo")
+    ffpo.add_argument("--ffpo-lambda", type=float, default=0.5)
+    ffpo.add_argument("--shared-advantage", action="store_true")
+    ffpo.add_argument("--steps", type=int, default=480)
+    ffpo.add_argument("--seed", type=int, default=42)
+    ffpo.add_argument("--kl-beta", type=float, default=0.04)
+    ffpo.add_argument("--count", type=int)
+    ffpo.add_argument("--vllm-server-url", required=True)
     grpo = commands.add_parser(
         "train-capo-grpo", help="Multimodal GRPO arms or FSDP joint curriculum on CUDA"
     )
@@ -536,6 +554,25 @@ def main() -> int:
             fwd_no_tool_share=args.fwd_no_tool_share,
             fwd_no_tool_end=args.fwd_no_tool_end,
             group_length_norm=not args.no_group_length_norm,
+            count=args.count,
+        )
+    elif args.command == "train-ffpo-grpo":
+        from inverser.capo.ffpo_grpo import run_ffpo_grpo
+
+        result = run_ffpo_grpo(
+            args.rows,
+            args.split,
+            args.model_path,
+            args.adapter,
+            args.output,
+            t5_arm=args.t5_reward,
+            base_arm=args.base_reward,
+            ffpo_lambda=args.ffpo_lambda,
+            shared_advantage=args.shared_advantage,
+            steps=args.steps,
+            seed=args.seed,
+            server_url=args.vllm_server_url,
+            kl_beta=args.kl_beta,
             count=args.count,
         )
     elif args.command == "run-agentic-baseline":
