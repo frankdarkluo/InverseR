@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Unified 2-GPU RL launcher (1 vLLM rollout server GPU + 1 trainer GPU) for:
-#   MODE=scalar  -> Scalar FAPO (`train-unified-grpo --t5-reward capo --base-reward capo`)
-#   MODE=outcome -> Matched Outcome GRPO (`train-unified-grpo --t5-reward outcome --base-reward outcome`)
-#   MODE=ffpo    -> FFPO factorized credit assignment (`train-ffpo-grpo --ffpo-lambda ${FFPO_LAMBDA:-0.5}`)
-#   MODE=shared  -> Shared-Advantage ablation (`train-ffpo-grpo --ffpo-lambda ${FFPO_LAMBDA:-0.5} --shared-advantage`)
+#   MODE=binary_outcome -> Standard Binary 0/1 Outcome GRPO / RLVR (`train-ffpo-v2-grpo --reward-mode binary_outcome`)
+#   MODE=outcome        -> Dense-Shaped Outcome GRPO (`train-unified-grpo --t5-reward outcome --base-reward outcome`)
+#   MODE=scalar         -> Scalar FAPO (`train-unified-grpo --t5-reward capo --base-reward capo`)
+#   MODE=ffpo           -> FFPO v1 (`train-ffpo-grpo --ffpo-lambda ${FFPO_LAMBDA:-0.5}`)
+#   MODE=shared         -> Shared-Advantage ablation (`train-ffpo-grpo --ffpo-lambda ${FFPO_LAMBDA:-0.5} --shared-advantage`)
+#   MODE=ffpo_v2        -> FFPO v2 `<events>`-only credit + group length norm (`train-ffpo-v2-grpo --reward-mode ffpo_v2`)
 # Usage:
 #   MODE=ffpo ADAPTER=<sft_adapter_dir> OUT=<run_dir> SERVER_GPU=0 TRAIN_GPU=1 [PORT=18091 STEPS=480 FFPO_LAMBDA=0.5] bash scripts/run_unified_rl.sh
 set -euo pipefail
@@ -46,8 +48,12 @@ elif [[ "$mode" == "ffpo" ]]; then
     cmd=(train-ffpo-grpo --t5-reward capo --base-reward capo --ffpo-lambda "${FFPO_LAMBDA:-0.5}")
 elif [[ "$mode" == "shared" ]]; then
     cmd=(train-ffpo-grpo --t5-reward capo --base-reward capo --ffpo-lambda "${FFPO_LAMBDA:-0.5}" --shared-advantage)
+elif [[ "$mode" == "binary_outcome" ]]; then
+    cmd=(train-ffpo-v2-grpo --reward-mode binary_outcome)
+elif [[ "$mode" == "ffpo_v2" ]]; then
+    cmd=(train-ffpo-v2-grpo --reward-mode ffpo_v2 --ffpo-lambda "${FFPO_LAMBDA:-0.5}" --pred-span "${PRED_SPAN:-events}")
 else
-    echo "Unknown MODE=$mode (expected scalar|outcome|ffpo|shared)" >&2
+    echo "Unknown MODE=$mode (expected binary_outcome|outcome|scalar|ffpo|shared|ffpo_v2)" >&2
     exit 1
 fi
 

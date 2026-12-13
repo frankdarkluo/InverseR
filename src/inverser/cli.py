@@ -195,6 +195,25 @@ def main() -> int:
     ffpo.add_argument("--kl-beta", type=float, default=0.04)
     ffpo.add_argument("--count", type=int)
     ffpo.add_argument("--vllm-server-url", required=True)
+    ffpo_v2 = commands.add_parser(
+        "train-ffpo-v2-grpo",
+        help="Binary 0/1 Outcome GRPO (`binary_outcome`) and upgraded `<events>`-span FFPO-v2 (`ffpo_v2`)",
+    )
+    ffpo_v2.add_argument("--rows", type=Path, default=Path("data/research/inverser-t5-rl/rows.jsonl"))
+    ffpo_v2.add_argument("--split", type=Path, default=Path("data/research/inverser/rl"))
+    ffpo_v2.add_argument("--model-path", type=Path, required=True)
+    ffpo_v2.add_argument("--adapter", type=Path, required=True)
+    ffpo_v2.add_argument("--output", type=Path, required=True)
+    ffpo_v2.add_argument("--reward-mode", choices=("binary_outcome", "ffpo_v2"), default="ffpo_v2")
+    ffpo_v2.add_argument("--ffpo-lambda", type=float, default=0.5)
+    ffpo_v2.add_argument("--pred-span", choices=("events", "pre_action", "shared"), default="events")
+    ffpo_v2.add_argument("--group-length-norm", dest="group_length_norm", action="store_true", default=None)
+    ffpo_v2.add_argument("--no-group-length-norm", dest="group_length_norm", action="store_false")
+    ffpo_v2.add_argument("--steps", type=int, default=480)
+    ffpo_v2.add_argument("--seed", type=int, default=42)
+    ffpo_v2.add_argument("--kl-beta", type=float, default=0.04)
+    ffpo_v2.add_argument("--count", type=int)
+    ffpo_v2.add_argument("--vllm-server-url", required=True)
     grpo = commands.add_parser(
         "train-capo-grpo", help="Multimodal GRPO arms or FSDP joint curriculum on CUDA"
     )
@@ -569,6 +588,25 @@ def main() -> int:
             base_arm=args.base_reward,
             ffpo_lambda=args.ffpo_lambda,
             shared_advantage=args.shared_advantage,
+            steps=args.steps,
+            seed=args.seed,
+            server_url=args.vllm_server_url,
+            kl_beta=args.kl_beta,
+            count=args.count,
+        )
+    elif args.command == "train-ffpo-v2-grpo":
+        from inverser.capo.ffpo_v2_grpo import run_ffpo_v2_grpo
+
+        result = run_ffpo_v2_grpo(
+            args.rows,
+            args.split,
+            args.model_path,
+            args.adapter,
+            args.output,
+            reward_mode=args.reward_mode,
+            ffpo_lambda=args.ffpo_lambda,
+            pred_span=args.pred_span,
+            group_length_norm=args.group_length_norm,
             steps=args.steps,
             seed=args.seed,
             server_url=args.vllm_server_url,
