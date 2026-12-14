@@ -227,9 +227,7 @@ def make_v2_reward(
                         pred = parse_forward_answer(
                             answer, ball_count=len(truth.resting_state), allow_json_fallback=False
                         )
-                        r = forward_reward_v2(
-                            pred, truth, radius, mode="capo", reasoning_tokens=thought
-                        )
+                        r = forward_reward_v2(pred, truth, radius, reasoning_tokens=thought).total
                     except ValueError:
                         pred, r = None, -1.0
                 fwd_buf.append((n, r, pred, truth, radius))

@@ -2,6 +2,7 @@
 
 from inverser.benchmark.vlm_suite import (
     DYNAMIC_PARAMETERS,
+    VLMForwardInput,
     VLMForwardOutput,
     VLMGoalInput,
     format_forward_answer,
@@ -122,3 +123,126 @@ def test_binary_outcome_forward_scores_exact_s_total() -> None:
     )
     r_zero, _ = score_binary_forward(format_forward_answer(wrong_truth), truth, radius=0.02625)
     assert abs(r_zero - 0.0) < 1e-9
+
+
+def test_make_v2_reward_end_to_end_all_kinds() -> None:
+    from types import SimpleNamespace
+
+    from inverser.capo.ffpo_v2_grpo import GROUP, make_v2_reward
+
+    sim = SnookerSimulator(PhysicsConfig())
+    cfg = sim.config.model_dump()
+    initial = Layout.model_validate(
+        {
+            "balls": [
+                {"ball_id": "cue", "kind": "cue", "status": "on_table", "xy_m": [0.9, 0.9]},
+                {"ball_id": "red_1", "kind": "red", "status": "on_table", "xy_m": [0.9, 1.5]},
+            ]
+        }
+    )
+    from inverser.schemas import CueAction
+
+    shot = CueAction(azimuth_deg=90.0, cue_speed_mps=1.2, tip_side=0.0, tip_vertical=0.0)
+    goal = sim.replay(initial, shot).goal
+    truth = VLMForwardOutput(
+        object_collisions=(True,),
+        first_contact=1,
+        cushion_set=("TOP",),
+        cushion_sequence=("TOP",),
+        frames=(((0.9, 1.0), (0.9, 1.6)),) * 5,
+        resting_state=((0.9, 1.2), (0.9, 2.0)),
+    )
+    goal_task = VLMGoalInput(
+        task_id="T4_visual_inverse",
+        episode_id="ep1",
+        initial_image="i.png",
+        goal_image="g.png",
+        ball_count=2,
+        table_metres=(1.778, 3.569),
+        ball_radius_m=sim.config.ball_radius_m,
+        parameters={k: float(cfg[k]) for k in DYNAMIC_PARAMETERS},
+        max_attempts=1,
+    ).model_dump(mode="json")
+
+    fwd_in = VLMForwardInput(
+        scene_id="sc1",
+        image="f.png",
+        ball_count=2,
+        table_metres=(1.778, 3.569),
+        ball_radius_m=0.02625,
+        parameters={k: float(cfg[k]) for k in DYNAMIC_PARAMETERS},
+        action=shot,
+    ).model_dump(mode="json")
+
+    pool = {
+        "forward": {
+            "fa": {"scene": {"forward": fwd_in}, "label": {"truth": truth.model_dump(mode="json")}},
+            "fb": {"scene": {"forward": fwd_in}, "label": {"truth": truth.model_dump(mode="json")}},
+        },
+        "t4": {
+            "g1": {
+                "scene": {"goals": [goal_task]},
+                "label": {
+                    "initial": initial.model_dump(mode="json"),
+                    "goal": goal.model_dump(mode="json"),
+                },
+            }
+        },
+        "t5": {
+            "t5_1": {
+                "task": goal_task,
+                "initial": initial.model_dump(mode="json"),
+                "goal": goal.model_dump(mode="json"),
+                "physics": None,
+                "replies": [],
+            }
+        },
+    }
+    fwd_txt = f"<think>ok</think>\n{format_forward_answer(truth)}"
+    goal_txt = (
+        "<think>ok</think>\n<answer>\n<collisions>1:true</collisions>\n<first_contact>1</first_contact>\n"
+        "<cushions>none</cushions>\n<azimuth_deg>90.0</azimuth_deg>\n<cue_speed_mps>1.2</cue_speed_mps>\n"
+        "<tip_side>0.0</tip_side>\n<tip_vertical>0.0</tip_vertical>\n</answer>"
+    )
+    texts = [fwd_txt] * (2 * GROUP) + [goal_txt] * (4 * GROUP)
+
+    class DummyTok:
+        def convert_tokens_to_ids(self, t: str) -> int:
+            return 1 if t == "<think>" else 2
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return texts[ids[0] - 1000].split("</think>\n", 1)[1] if ids[0] >= 1000 else "ok"
+
+    comp_ids = [[100, 2, 1000 + i] for i in range(len(texts))]
+    keys = ["fa"] * GROUP + ["fb"] * GROUP + ["g1"] * (2 * GROUP) + ["t5_1"] * (2 * GROUP)
+    kinds = (
+        ["forward"] * (2 * GROUP)
+        + ["t4_tools"] * GROUP
+        + ["t4_none"] * GROUP
+        + ["t5"] * (2 * GROUP)
+    )
+    zeros = [0] * len(texts)
+
+    for mode in ("ffpo_v2", "binary_outcome"):
+        holder = [SimpleNamespace()]
+        logged: dict[str, float] = {}
+        fn = make_v2_reward(DummyTok(), pool, holder, reward_mode=mode)
+        rews = fn(
+            comp_ids,
+            keys,
+            kinds,
+            ["none"] * len(texts),
+            zeros,
+            zeros,
+            zeros,
+            zeros,
+            zeros,
+            zeros,
+            log_metric=lambda k, v: logged.setdefault(k, float(v)),
+        )
+        assert len(rews) == 6 * GROUP and all(isinstance(r, float) and r > 0.5 for r in rews)
+        assert (
+            "forward/reward_mean" in logged
+            and "t4_tools/success" in logged
+            and "t5/success" in logged
+        )
