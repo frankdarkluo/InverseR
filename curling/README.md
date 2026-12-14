@@ -14,6 +14,9 @@ Championship mixed-doubles curling benchmark (`T1`–`T5` + hidden-ice `T5H`), S
 | `build_curling_recover.py` | Injects `15%` error-recovery segments (`failed <call> -> tool error -> 1-line fix -> corrected <call>`) verified against `curling_tools_eval` |
 | `curling_tools_eval.py`, `curling_eval.py`, `eval_report.py` | In-process vLLM think-time tool evaluator (`FWD`, `T4`, `T5`, `T5H`), OpenAI-endpoint evaluator, and summary reporter |
 | `failure_diagnosis.py` | Three-level failure attribution across scene perception (`reading_forward` / `Read:`), physical priors (`too_slow`, turn, curl compensation, component oracles), and feedback utilization |
+| `curling_quadrant_attribution.py` | `(S × E)` four-quadrant Prediction–Control Gap & fluke-rate replay scorer on FCV1 physics |
+| `build_curling_t5_rl.py` | Builds multi-turn `T5` / `T5H` RL calibration prompts from the game-disjoint `pool == "rl"` split |
+| `curling_grpo.py`, `run_curling_rl.sh` | Unified Curling RL trainer (`binary_outcome`, `dense_outcome`, `scalar_fapo`, `ffpo_v2`) supporting both 2-GPU split and 1×A100 co-located modes |
 
 ## Quick Build & Pipeline
 
