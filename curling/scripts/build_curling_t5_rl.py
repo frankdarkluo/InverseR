@@ -37,10 +37,23 @@ SEED = 42
 _ROOT: Path
 
 
+def _safe_link(out: Path, rel: str) -> str:
+    dst = out / rel
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src = (_ROOT / "public" / rel).resolve()
+        try:
+            os.link(src, dst)
+        except OSError:
+            os.symlink(src, dst)
+    return rel
+
+
 def _init(root: Path) -> None:
     global _ROOT
     _ROOT = root
     SFT._init(root)
+    SFT.link = _safe_link
 
 
 def _build_one(args: tuple[dict, dict, Path]) -> list[dict]:
