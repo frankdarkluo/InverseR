@@ -291,6 +291,7 @@ def make_v2_reward(
         if trainer_holder:
             trainer_holder[0]._ffpo_v2_events = ffpo_events
             trainer_holder[0]._ffpo_v2_kinds = list(kind)
+            trainer_holder[0]._ffpo_v2_comp_ids = [list(x) for x in completion_ids]
 
         if log_metric is not None:
             costs = cost_fn(
@@ -344,11 +345,8 @@ def run_ffpo_v2_grpo(
     if pred_span not in PRED_SPANS:
         raise ValueError(f"Unknown pred_span={pred_span!r}; expected {PRED_SPANS}")
     use_len_norm = (reward_mode == "ffpo_v2") if group_length_norm is None else group_length_norm
-    if os.environ.get("WANDB_MODE") in ("offline", "disabled"):
-        raise ValueError("Unified RL requires online W&B logging")
-    os.environ.setdefault("WANDB_PROJECT", "inverser")
-    os.environ.setdefault("WANDB_RUN_GROUP", f"ffpo-v2-{reward_mode}")
-    os.environ["WANDB_NAME"] = output.name
+    if os.environ.get("WANDB_MODE", "online").lower() != "online":
+        raise ValueError("Unified RL requires online W&B logging; unset WANDB_MODE")
 
     import torch
     from datasets import Dataset
@@ -356,10 +354,54 @@ def run_ffpo_v2_grpo(
     from transformers import AutoModelForImageTextToText, AutoProcessor
     from trl import GRPOConfig, GRPOTrainer
 
-    t5_grpo.ROWS = {row["key"]: row for row in t5_grpo.t5_rows(rows_path, count)}
+    from inverser.wandb_tracker import start_wandb_run
+
     pool = unified_grpo.pools(split, rows_path, count)
+    t5_grpo.ROWS.update(pool["t5"])
+    settings = {
+        "schema_version": "ffpo-v2-grpo-v1",
+        "reward_mode": reward_mode,
+        "ffpo_lambda": ffpo_lambda if reward_mode == "ffpo_v2" else 0.0,
+        "pred_span": pred_span if reward_mode == "ffpo_v2" else "none",
+        "group_length_norm": use_len_norm,
+        "steps": steps,
+        "seed": seed,
+        "kl_beta": kl_beta,
+        "plan": list(PLAN),
+        "base_model_path": str(base),
+        "adapter": str(adapter),
+        "init_adapter_sha256": file_sha256(adapter / "adapter_model.safetensors"),
+        "rows_sha256": file_sha256(rows_path),
+        "split_manifest_sha256": file_sha256(split / "manifest.json"),
+    }
+    run = start_wandb_run(
+        name=output.name,
+        job_type="rl",
+        config=settings,
+        tags=["rl", "unified", reward_mode],
+        group="ffpo-v2",
+    )
+    if run is None:
+        raise RuntimeError("W&B did not start; ensure WANDB_API_KEY is set in .env")
+
+    backbone = AutoModelForImageTextToText.from_pretrained(
+        base, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa"
+    )
+    policy = PeftModel.from_pretrained(backbone, adapter, is_trainable=True, local_files_only=True)
+    processor = AutoProcessor.from_pretrained(base, local_files_only=True)
+    processor.tokenizer.padding_side = "left"
+
+    dataset = Dataset.from_list(
+        [
+            {"prompt": row["prompt"], "images": row["images"], "key": key, "kind": "t5"}
+            for key, row in pool["t5"].items()
+        ]
+    ).with_transform(
+        lambda batch: (
+            batch | {"images": [[t5_grpo.rgb(p) for p in names] for names in batch["images"]]}
+        )
+    )
     rng = random.Random(seed)
-    items = [row for _ in range(steps) for row in unified_grpo.draw(rng, pool)]
 
     class FFPOV2Trainer(GRPOTrainer):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -378,15 +420,19 @@ def run_ffpo_v2_grpo(
             return out
 
         def _generate_and_score_completions(self, inputs: list[dict[str, Any]]) -> dict[str, Any]:
-            self.unified_kinds = [x["kind"] for x in inputs]
-            self.unified_keys = [x["key"] for x in inputs]
-            out = super()._generate_and_score_completions(inputs)
+            batch = unified_grpo.draw(rng, pool)
+            if len(batch) != len(inputs):
+                raise ValueError("Generation batch must hold the six groups of a step")
+            self.unified_kinds = [x["kind"] for x in batch]
+            self.unified_keys = [x["key"] for x in batch]
+            out = super()._generate_and_score_completions(batch)
             mask = out["completion_mask"]
             pad_t = int(mask.shape[1])
-            comp_ids_list = [
-                row_ids[: int(row_m.sum().item())].tolist()
-                for row_ids, row_m in zip(out["completion_ids"], mask, strict=True)
-            ]
+            comp_ids_list = getattr(
+                self,
+                "_ffpo_v2_comp_ids",
+                [row_ids.tolist() for row_ids in out["completion_ids"]],
+            )
 
             adv = out["advantages"]
             if reward_mode == "ffpo_v2" and ffpo_lambda != 0.0:
@@ -412,15 +458,7 @@ def run_ffpo_v2_grpo(
             out["advantages"] = adv
             return out
 
-    parsed = urlparse(server_url)
-    processor = AutoProcessor.from_pretrained(str(base), local_files_only=True)
-    processor.tokenizer.padding_side = "left"
-    model = AutoModelForImageTextToText.from_pretrained(
-        str(base), dtype=torch.bfloat16, local_files_only=True
-    )
-    model = PeftModel.from_pretrained(model, str(adapter), is_trainable=True)
     output.mkdir(parents=True, exist_ok=True)
-
     holder: list[Any] = []
     reward_fn = make_v2_reward(processor.tokenizer, pool, holder, reward_mode=reward_mode)
     cost_fn = tool_grpo.make_tool_cost(t5_grpo.OVER_BUDGET_COST, t5_grpo.MAX_TOOL_COST)
@@ -429,81 +467,47 @@ def run_ffpo_v2_grpo(
         output_dir=str(output),
         max_steps=steps,
         seed=seed,
-        data_seed=seed,
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=len(PLAN) * GROUP // 4,
+        num_generations=GROUP,
+        max_completion_length=1536,
+        temperature=0.8,
+        beta=kl_beta,
         learning_rate=unified_grpo.LEARNING_RATE,
         lr_scheduler_type="constant",
-        beta=kl_beta,
-        loss_type="dapo",
-        epsilon_high=0.28,
-        per_device_train_batch_size=GROUP,
-        gradient_accumulation_steps=len(PLAN),
-        num_generations=GROUP,
-        generation_batch_size=len(PLAN) * GROUP,
-        shuffle_dataset=False,
-        bf16=True,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
-        max_completion_length=tool_grpo.CONTEXT,
-        temperature=1.0,
-        use_vllm=True,
-        vllm_mode="server",
-        vllm_server_host=parsed.hostname or "127.0.0.1",
-        vllm_server_port=parsed.port or 18091,
-        vllm_importance_sampling_mode="sequence_mask",
-        vllm_importance_sampling_cap=3.0,
+        bf16=True,
+        scale_rewards="group",
+        loss_type="dapo",
+        report_to=[],
+        remove_unused_columns=False,
         logging_steps=1,
         save_strategy="steps",
         save_steps=unified_grpo.SAVE_EVERY,
-        report_to=["wandb"],
-        run_name=output.name,
-        remove_unused_columns=False,
+        disable_tqdm=True,
+        use_vllm=True,
+        vllm_mode="server",
+        vllm_server_base_url=server_url,
+        vllm_importance_sampling_mode="token_truncate",
+        generation_kwargs={"thinking_token_budget": 1024},
+        vllm_group_port=51216 + (urlparse(server_url).port or 18091) - 18041,
     )
     trainer = FFPOV2Trainer(
-        model=model,
+        model=policy,
         reward_funcs=[reward_fn, cost_fn],
         args=cfg,
-        train_dataset=Dataset.from_list(items),
         processing_class=processor,
+        train_dataset=dataset,
         rollout_func=unified_grpo.unified_rollout,
+        callbacks=[unified_grpo.full_logger(run, output / "metrics.jsonl")],
     )
     holder.append(trainer)
-    trainer.add_callback(t5_grpo._JsonLog(output / "metrics.jsonl"))
-    trainer.train()
-    final = output / f"checkpoint-{steps}"
-    if not final.is_dir():
-        trainer.save_model(str(final))
-    write_json(
-        output / "manifest.json",
-        {
-            "schema_version": "ffpo-v2-grpo-v1",
-            "reward_mode": reward_mode,
-            "ffpo_lambda": ffpo_lambda if reward_mode == "ffpo_v2" else 0.0,
-            "pred_span": pred_span if reward_mode == "ffpo_v2" else "none",
-            "group_length_norm": use_len_norm,
-            "steps": steps,
-            "seed": seed,
-            "kl_beta": kl_beta,
-            "plan": list(PLAN),
-            "base_model_path": str(base),
-            "init_adapter": str(adapter),
-            "init_adapter_sha256": file_sha256(adapter / "adapter_model.safetensors"),
-            "rows_sha256": file_sha256(rows_path),
-            "split_manifest_sha256": file_sha256(split / "manifest.json"),
-            "code_sha256": {
-                p: file_sha256(Path(__file__).resolve().parents[3] / p)
-                for p in (
-                    "src/inverser/capo/ffpo_v2_grpo.py",
-                    "src/inverser/capo/unified_grpo.py",
-                    "src/inverser/capo/fwd_tools.py",
-                    "src/inverser/capo/t5_grpo.py",
-                    "src/inverser/capo/tool_grpo.py",
-                    "src/inverser/capo/capo_grpo.py",
-                    "src/inverser/capo/skills.py",
-                )
-            },
-        },
-    )
-    return final
+    write_json(output / "manifest.json", settings)
+    res = trainer.train()
+    trainer.save_model(str(output / "checkpoint"))
+    run.finish()
+    return output / f"checkpoint-{res.global_step}"
 
 
 def main() -> None:

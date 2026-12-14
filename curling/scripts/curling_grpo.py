@@ -542,6 +542,7 @@ def make_curling_rewards(
         if holder:
             holder[0]._curling_events = ffpo_evs
             holder[0]._curling_kinds = list(kind)
+            holder[0]._curling_comp_ids = [list(x) for x in completion_ids]
 
         if log_metric is not None:
             for name in sorted(set(kind)):
@@ -599,14 +600,22 @@ def run_curling_grpo(
     from transformers import AutoModelForImageTextToText, AutoProcessor
     from trl import GRPOConfig, GRPOTrainer
 
+    from inverser.capo import unified_grpo
     from inverser.capo.capo_trainer import LORA_TARGETS  # noqa: F401
+    from inverser.wandb_tracker import start_wandb_run
 
     pool = build_pools(bench, t5_rows_path, limit=limit)
     plan = ("fwd_calc", "fwd_none", "t4_tools", "t4_none")
     if pool["t5"] and pool["t5h"]:
         plan = (*plan, "t5", "t5h")
     rng = random.Random(seed)
-    items = [row for _ in range(steps) for row in draw_step(rng, pool, plan)]
+    seed_rows = [
+        {"prompt": r["prompt"], "images": r["images"], "key": r["key"], "kind": r["kind"]}
+        for r in pool["t4_tools"][: max(64, len(plan) * GROUP)]
+    ]
+    dataset = Dataset.from_list(seed_rows).with_transform(
+        lambda batch: batch | {"images": [[_rgb(p) for p in names] for names in batch["images"]]}
+    )
 
     class CurlingFFPOTrainer(GRPOTrainer):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -625,15 +634,19 @@ def run_curling_grpo(
             return out
 
         def _generate_and_score_completions(self, inputs: list[dict[str, Any]]) -> dict[str, Any]:
-            self.curling_kinds = [x["kind"] for x in inputs]
-            self.curling_keys = [x["key"] for x in inputs]
-            out = super()._generate_and_score_completions(inputs)
+            batch = draw_step(rng, pool, plan)
+            if len(batch) != len(inputs):
+                raise ValueError("Generation batch size mismatch")
+            self.curling_kinds = [x["kind"] for x in batch]
+            self.curling_keys = [x["key"] for x in batch]
+            out = super()._generate_and_score_completions(batch)
             mask = out["completion_mask"]
             pad_t = int(mask.shape[1])
-            comp_ids_list = [
-                row_ids[: int(row_m.sum().item())].tolist()
-                for row_ids, row_m in zip(out["completion_ids"], mask, strict=True)
-            ]
+            comp_ids_list = getattr(
+                self,
+                "_curling_comp_ids",
+                [row_ids.tolist() for row_ids in out["completion_ids"]],
+            )
             adv = out["advantages"]
             if reward_mode == "ffpo_v2" and ffpo_lambda != 0.0:
                 adv_2d = curling_token_advantages(
@@ -656,13 +669,31 @@ def run_curling_grpo(
             out["advantages"] = adv
             return out
 
-    parsed = urlparse(server_url)
+    settings = {
+        "schema_version": "curling-grpo-v1",
+        "reward_mode": reward_mode,
+        "ffpo_lambda": ffpo_lambda if reward_mode == "ffpo_v2" else 0.0,
+        "pred_span": pred_span if reward_mode == "ffpo_v2" else "none",
+        "group_length_norm": use_len_norm,
+        "rollout_cost": rollout_cost,
+        "plan": list(plan),
+        "steps": steps,
+        "seed": seed,
+        "kl_beta": kl_beta,
+    }
+    run = start_wandb_run(
+        name=output.name,
+        job_type="curling-rl",
+        config=settings,
+        tags=["rl", "curling", reward_mode],
+        group="curling-rl",
+    )
     processor = AutoProcessor.from_pretrained(str(base_model), local_files_only=True)
     processor.tokenizer.padding_side = "left"
     model = AutoModelForImageTextToText.from_pretrained(
-        str(base_model), dtype=torch.bfloat16, local_files_only=True
+        str(base_model), dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa"
     )
-    model = PeftModel.from_pretrained(model, str(adapter), is_trainable=True)
+    model = PeftModel.from_pretrained(model, str(adapter), is_trainable=True, local_files_only=True)
     output.mkdir(parents=True, exist_ok=True)
 
     holder: list[Any] = []
@@ -673,67 +704,49 @@ def run_curling_grpo(
         output_dir=str(output),
         max_steps=steps,
         seed=seed,
-        data_seed=seed,
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=len(plan) * GROUP // 4,
+        num_generations=GROUP,
+        max_completion_length=1536,
+        temperature=0.8,
+        beta=kl_beta,
         learning_rate=LEARNING_RATE,
         lr_scheduler_type="constant",
-        beta=kl_beta,
-        loss_type="dapo",
-        epsilon_high=0.28,
-        per_device_train_batch_size=GROUP,
-        gradient_accumulation_steps=len(plan),
-        num_generations=GROUP,
-        generation_batch_size=len(plan) * GROUP,
-        shuffle_dataset=False,
-        bf16=True,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
-        max_completion_length=T.CONTEXT,
-        temperature=1.0,
-        use_vllm=True,
-        vllm_mode="server",
-        vllm_server_host=parsed.hostname or "127.0.0.1",
-        vllm_server_port=parsed.port or 18111,
-        vllm_importance_sampling_mode="sequence_mask",
-        vllm_importance_sampling_cap=3.0,
+        bf16=True,
+        scale_rewards="group",
+        loss_type="dapo",
+        report_to=[],
+        remove_unused_columns=False,
         logging_steps=1,
         save_strategy="steps",
         save_steps=SAVE_EVERY,
-        report_to=["wandb"] if os.environ.get("WANDB_MODE") != "disabled" else [],
-        run_name=output.name,
-        remove_unused_columns=False,
+        disable_tqdm=True,
+        use_vllm=True,
+        vllm_mode="server",
+        vllm_server_base_url=server_url,
+        vllm_importance_sampling_mode="token_truncate",
+        generation_kwargs={"thinking_token_budget": 1024},
+        vllm_group_port=51216 + (urlparse(server_url).port or 18111) - 18041,
     )
+    cbs = [unified_grpo.full_logger(run, output / "metrics.jsonl")] if run else []
     trainer = CurlingFFPOTrainer(
         model=model,
         reward_funcs=[reward_fn, cost_fn],
         args=cfg,
-        train_dataset=Dataset.from_list(items),
+        train_dataset=dataset,
         processing_class=processor,
         rollout_func=make_rollout_func(pool),
+        callbacks=cbs,
     )
     holder.append(trainer)
-    trainer.train()
-    final = output / f"checkpoint-{steps}"
-    if not final.is_dir():
-        trainer.save_model(str(final))
-    (output / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "curling-grpo-v1",
-                "reward_mode": reward_mode,
-                "ffpo_lambda": ffpo_lambda if reward_mode == "ffpo_v2" else 0.0,
-                "pred_span": pred_span if reward_mode == "ffpo_v2" else "none",
-                "group_length_norm": use_len_norm,
-                "rollout_cost": rollout_cost,
-                "plan": list(plan),
-                "steps": steps,
-                "seed": seed,
-                "kl_beta": kl_beta,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    return final
+    (output / "manifest.json").write_text(json.dumps(settings, indent=2) + "\n")
+    res = trainer.train()
+    trainer.save_model(str(output / "checkpoint"))
+    if run:
+        run.finish()
+    return output / f"checkpoint-{res.global_step}"
 
 
 def main() -> None:
